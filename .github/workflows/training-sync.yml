@@ -1,0 +1,32 @@
+name: Synchronise PowerToys
+
+on:
+  schedule:
+  - cron: '7,17,27,37,47,57 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: training-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout training repository
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Import Microsoft changes
+        run: |
+          git config user.name "Training Sync"
+          git config user.email "training-sync@users.noreply.github.com"
+          git fetch https://github.com/microsoft/PowerToys.git main
+          git merge --no-edit FETCH_HEAD
+          git push origin master
