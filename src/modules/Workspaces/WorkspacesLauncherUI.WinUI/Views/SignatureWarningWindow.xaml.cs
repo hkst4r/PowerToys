@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using ManagedCommon;
 using Microsoft.PowerToys.Common.UI.Controls.Window;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -16,6 +17,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
+using Windows.UI.Core;
 using WorkspacesLauncherUI.Helpers;
 using WorkspacesLauncherUI.Models;
 using VirtualKey = Windows.System.VirtualKey;
@@ -32,30 +34,27 @@ namespace WorkspacesLauncherUI
         private readonly IntPtr _windowHandle;
         private readonly IntPtr _owner;
         private readonly RectInt32? _ownerBounds;
+        private readonly CopyErrorDialogController _copyErrorController = new CopyErrorDialogController();
         private bool _readyForChoice;
         private bool _dismissedByOwner;
         private bool _closed;
         private bool _rendered;
         private bool _resizePending;
-        private bool _pendingBringDetailsIntoView;
-        private ContentDialog _copyError;
 
         public SignatureWarningWindow(SignatureWarningRequest request)
         {
             _request = request;
             InitializeComponent();
             Root.DataContext = request;
-            var title = string.IsNullOrEmpty(request.Title) ? "Workspaces" : request.Title;
-            Title = title;
-            AppTitleBar.Title = title;
+            Title = string.IsNullOrEmpty(request.Title) ? "Workspaces" : request.Title;
             Root.Language = CultureInfo.CurrentUICulture.IetfLanguageTag;
             Root.FlowDirection = CultureInfo.CurrentUICulture.TextInfo.IsRightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
 
             _windowHandle = WinRT.Interop.WindowNative.GetWindowHandle(this);
 
+            // Dialog-style chrome: closing the window is the same as Skip, so the caption buttons are redundant.
             ExtendsContentIntoTitleBar = true;
-            SetTitleBar(AppTitleBar);
-            TitleBarHelper.SetPreferredTheme(this);
+            AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Collapsed;
             AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "Workspaces", "Workspaces.ico"));
             WindowHelpers.ForceTopBorder1PixelInsetOnWindows10(_windowHandle);
             ThemeHelpers.SetImmersiveDarkMode(_windowHandle, Root.ActualTheme == ElementTheme.Dark);
@@ -104,7 +103,7 @@ namespace WorkspacesLauncherUI
                 _closed = true;
                 Root.ActualThemeChanged -= Root_ActualThemeChanged;
                 CompositionTarget.Rendering -= OnRendering;
-                _copyError?.Hide();
+                HideCopyErrorDialog();
                 if (_owner != IntPtr.Zero)
                 {
                     EnableWindow(_owner, true);
@@ -130,18 +129,6 @@ namespace WorkspacesLauncherUI
             ScheduleResize(recenter: !_rendered);
         }
 
-        private void DetailsExpander_Expanding(Expander sender, ExpanderExpandingEventArgs args)
-        {
-            _pendingBringDetailsIntoView = true;
-            ScheduleResize(recenter: false);
-        }
-
-        private void DetailsExpander_Collapsed(Expander sender, ExpanderCollapsedEventArgs args)
-        {
-            _pendingBringDetailsIntoView = false;
-            ScheduleResize(recenter: false);
-        }
-
         private void ScheduleResize(bool recenter)
         {
             if (_closed || _resizePending)
@@ -159,21 +146,6 @@ namespace WorkspacesLauncherUI
                 }
 
                 UpdateWindowHeightToContent(recenter);
-                if (_pendingBringDetailsIntoView && DetailsExpander.IsExpanded)
-                {
-                    _pendingBringDetailsIntoView = false;
-                    DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
-                    {
-                        if (!_closed && DetailsExpander.IsExpanded)
-                        {
-                            ContentScrollViewer.UpdateLayout();
-                            if (ContentScrollViewer.ScrollableHeight > 0)
-                            {
-                                ContentScrollViewer.ChangeView(null, ContentScrollViewer.ScrollableHeight, null);
-                            }
-                        }
-                    });
-                }
             });
         }
 
@@ -189,9 +161,8 @@ namespace WorkspacesLauncherUI
                 ? Root.XamlRoot.RasterizationScale
                 : (dpi == 0 ? 96 : dpi) / 96.0;
 
-            var titleBarHeight = AppTitleBar.ActualHeight > 0 ? AppTitleBar.ActualHeight : 32;
             var actionsHeight = WarningActions.ActualHeight + WarningActions.Margin.Top + WarningActions.Margin.Bottom;
-            var desiredClientHeightDip = titleBarHeight + BodyGrid.Padding.Top + BodyGrid.Padding.Bottom + ContentPanel.ActualHeight + actionsHeight;
+            var desiredClientHeightDip = ContentPanel.ActualHeight + actionsHeight + 1;
             var nonClientHeightPx = Math.Max(0, AppWindow.Size.Height - AppWindow.ClientSize.Height);
 
             var desiredSize = WindowPlacement.GetAdaptiveWindowSize(
@@ -269,11 +240,8 @@ namespace WorkspacesLauncherUI
             _dismissedByOwner = true;
             _readyForChoice = false;
             RunAnywayButton.IsEnabled = false;
-            _copyError?.Hide();
-            if (!_closed)
-            {
-                Close();
-            }
+            HideCopyErrorDialog();
+            CloseIfOpen();
         }
 
         private void RunAnyway_Click(object sender, RoutedEventArgs e)
@@ -284,19 +252,72 @@ namespace WorkspacesLauncherUI
             }
         }
 
-        private void Skip_Click(object sender, RoutedEventArgs e) => Close();
+        private void Skip_Click(object sender, RoutedEventArgs e) => CloseIfOpen();
+
+        private void CloseIfOpen()
+        {
+            if (!_closed)
+            {
+                Close();
+            }
+        }
+
+        private void HideCopyErrorDialog() =>
+            _copyErrorController.HideIfOpen(exception => Logger.LogError("Unable to close Workspaces elevation warning copy-error dialog", exception));
+
+        private static bool HasModifierKeys() =>
+            IsKeyDown(VirtualKey.Control) ||
+            IsKeyDown(VirtualKey.Menu) ||
+            IsKeyDown(VirtualKey.Shift) ||
+            IsKeyDown(VirtualKey.LeftWindows) ||
+            IsKeyDown(VirtualKey.RightWindows);
+
+        private static bool IsKeyDown(VirtualKey key) =>
+            InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
 
         private void Root_KeyDown(object sender, KeyRoutedEventArgs e)
         {
             if (e.Key == VirtualKey.Escape)
             {
-                e.Handled = true;
-                Close();
+                if (SignatureWarningKeyboardHelper.ShouldTriggerSkipOnEscape(
+                    _copyErrorController.IsOpen,
+                    _dismissedByOwner || _closed,
+                    e.Handled,
+                    e.KeyStatus.WasKeyDown,
+                    HasModifierKeys()))
+                {
+                    e.Handled = true;
+                    CloseIfOpen();
+                }
+
+                return;
+            }
+
+            if (e.Key == VirtualKey.Enter)
+            {
+                var focusedElement = Root.XamlRoot != null ? FocusManager.GetFocusedElement(Root.XamlRoot) : null;
+                if (SignatureWarningKeyboardHelper.ShouldTriggerDefaultSkipOnEnter(
+                    e.OriginalSource,
+                    focusedElement,
+                    _copyErrorController.IsOpen,
+                    _dismissedByOwner || _closed,
+                    e.Handled,
+                    e.KeyStatus.WasKeyDown,
+                    HasModifierKeys()))
+                {
+                    e.Handled = true;
+                    CloseIfOpen();
+                }
             }
         }
 
         private async void CopyDetails_Click(object sender, RoutedEventArgs e)
         {
+            if (_dismissedByOwner || _closed || _copyErrorController.IsOpen)
+            {
+                return;
+            }
+
             try
             {
                 var content = new DataPackage();
@@ -307,18 +328,22 @@ namespace WorkspacesLauncherUI
             catch (Exception exception) when (exception is ExternalException || exception is InvalidOperationException)
             {
                 Logger.LogError("Unable to copy Workspaces elevation warning details", exception);
-                if (!_dismissedByOwner && !_closed)
-                {
-                    _copyError = new ContentDialog
+                var xamlRoot = Root.IsLoaded ? Root.XamlRoot : null;
+                await _copyErrorController.TryShowAsync(
+                    canShow: !_dismissedByOwner && !_closed && xamlRoot != null,
+                    createDialog: () =>
                     {
-                        XamlRoot = Root.XamlRoot,
-                        Title = Title,
-                        Content = _request.CopyDetailsErrorText,
-                        CloseButtonText = _request.CopyDetailsAcknowledgementText,
-                    };
-                    await _copyError.ShowAsync();
-                    _copyError = null;
-                }
+                        var dialog = new ContentDialog
+                        {
+                            XamlRoot = xamlRoot,
+                            Title = Title,
+                            Content = _request.CopyDetailsErrorText,
+                            CloseButtonText = _request.CopyDetailsAcknowledgementText,
+                            DefaultButton = ContentDialogButton.Close,
+                        };
+                        return (async () => { await dialog.ShowAsync(); }, dialog.Hide);
+                    },
+                    onError: showException => Logger.LogError("Unable to display Workspaces elevation warning copy-error dialog", showException));
             }
         }
 
